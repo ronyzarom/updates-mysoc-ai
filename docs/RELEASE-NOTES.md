@@ -11,8 +11,18 @@ see the Relay section of [UPDATER-RELEASE.md](UPDATER-RELEASE.md).
 
 ## 1.22.0 — No fixed artifact size cap; downloads bounded by speed, not duration
 
-**Build:** 1.22.0.1 · branch `version/1.22.0` (cut from `main` at `ba518a8`, which contains `v1.21.1.1`).
-**Status:** local candidate — validated locally, **not deployed**. Server, nginx, and updater rollout wait for an explicit instruction.
+**Build:** 1.22.0.1 · commit `aab680f` · tag `v1.22.0.1` · branch `version/1.22.0` (cut from `main` at `ba518a8`, which contains `v1.21.1.1`).
+**Status:** `update-server` `1.22.0.1` (`aab680f67c09`) live on `updates.mysoc.ai` since 2026-12-01 15:36 UTC, nginx body limit lifted; **`updater` `1.22.0.1` on `alpha` only** — alpha soak passed (8/8 nodes). `/install/` kits stay on `1.21.1.1` until production. Widening to `beta` waits for an explicit instruction.
+
+**Local validation:** `gofmt`, `go vet`, `go test -race ./...` (DB-backed suites against disposable databases), and an end-to-end run of the real `update-server` binary: a 1,288,490,188-byte (1.2 GiB) upload accepted (`201`), then downloaded through the updater client with no cap configured, checksum matching. Kits built from the clean commit: `widecore-updater-kit-1.22.0.1.tar.gz` `2d6f1ca8…`, `siemcore-…` `6372c9d4…`, `mysoc-…` `096dab1f…`; `updater-linux-amd64` `ec42c740…`, `updater-linux-arm64` `8e971f15…`.
+
+**Deploy & ring soak (UTC, 2026-12-01):**
+- 15:35: pre-deploy backup `~/backups/release-1.22.0.1-20261201T1535*` (`mysoc_updates.dump`, `update-server-1.21.1.1`, `SHA256SUMS`, later `updates-mysoc-ai.conf.pre-1.22.0.1`) + `bin/update-server.pre-1.22.0.1`.
+- 15:36:31: `update-server` `1.22.0.1` (`aab680f67c09`, `sha256: 43832969…`) live on `https://updates.mysoc.ai/health` (schema at head `20`, no migration).
+- 15:37: nginx `server_blocks/updates-mysoc-ai.conf` — `client_max_body_size 500M` → `0` in `/api/` and the versioned location; `nginx -t` ok, reloaded. Verified: a request declaring a 600 MB body now reaches the server (`401` without a key) instead of nginx's `413`.
+- 15:37:29: `updater-linux-amd64` and `updater-linux-arm64` `1.22.0.1` published to `alpha` (signed; checksums match the local build).
+- 15:37:33–15:38:31: the four `mysoc` relays downloaded the new updater from the server (full 10,367,160 bytes each); `mysoc-testing-mysoc-ai` pulled it a second time into its relay cache through the new per-artifact pull and served its four children from there.
+- 15:44 (`alpha` soak pass): 8/8 active `alpha` nodes on `1.22.0.1` — `mysoc` relays `ip-172-26-7-251`, `mysoc-fresh-test`, `testing-dr-a`, `testing-dr-b` with `self_update.last_result` `1.21.1.1 → 1.22.0.1` `success=true` (15:37:56–15:38:43) and `relay_listener_ok: true` from their second cycle on (the first post-restart heartbeat reports `false` while the listener is still starting, as in earlier releases); `siemcore` `bezeq-pod-test-a`, `bezeq-pod-test-b`, `ip-172-26-13-54` and `widecore-test-1` heartbeating through `mysoc-testing-mysoc-ai` on `1.22.0.1` for 4–5 cycles; every `last_update_attempt` `success=true`; nothing pending; zero 5xx since deploy.
 
 ### What changed
 
