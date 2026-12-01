@@ -12,7 +12,7 @@ see the Relay section of [UPDATER-RELEASE.md](UPDATER-RELEASE.md).
 ## 1.22.0 — No fixed artifact size cap; downloads bounded by speed, not duration
 
 **Build:** 1.22.0.1 · commit `aab680f` · tag `v1.22.0.1` · branch `version/1.22.0` (cut from `main` at `ba518a8`, which contains `v1.21.1.1`).
-**Status:** `update-server` `1.22.0.1` (`aab680f67c09`) live on `updates.mysoc.ai` since 2026-12-01 15:36 UTC, nginx body limit lifted; **`updater` `1.22.0.1` on `alpha` only** — alpha soak passed (8/8 nodes). `/install/` kits stay on `1.21.1.1` until production. Widening to `beta` waits for an explicit instruction.
+**Status:** `update-server` `1.22.0.1` (`aab680f67c09`) live on `updates.mysoc.ai` since 2026-12-01 15:36 UTC, nginx body limit lifted; **`updater` `1.22.0.1` on `alpha,beta`** (15:37 `alpha` → 15:54 `beta`) — both soaks passed (10/10 nodes). `/install/` kits stay on `1.21.1.1` until production. Widening to `stable` waits for an explicit instruction.
 
 **Local validation:** `gofmt`, `go vet`, `go test -race ./...` (DB-backed suites against disposable databases), and an end-to-end run of the real `update-server` binary: a 1,288,490,188-byte (1.2 GiB) upload accepted (`201`), then downloaded through the updater client with no cap configured, checksum matching. Kits built from the clean commit: `widecore-updater-kit-1.22.0.1.tar.gz` `2d6f1ca8…`, `siemcore-…` `6372c9d4…`, `mysoc-…` `096dab1f…`; `updater-linux-amd64` `ec42c740…`, `updater-linux-arm64` `8e971f15…`.
 
@@ -23,6 +23,8 @@ see the Relay section of [UPDATER-RELEASE.md](UPDATER-RELEASE.md).
 - 15:37:29: `updater-linux-amd64` and `updater-linux-arm64` `1.22.0.1` published to `alpha` (signed; checksums match the local build).
 - 15:37:33–15:38:31: the four `mysoc` relays downloaded the new updater from the server (full 10,367,160 bytes each); `mysoc-testing-mysoc-ai` pulled it a second time into its relay cache through the new per-artifact pull and served its four children from there.
 - 15:44 (`alpha` soak pass): 8/8 active `alpha` nodes on `1.22.0.1` — `mysoc` relays `ip-172-26-7-251`, `mysoc-fresh-test`, `testing-dr-a`, `testing-dr-b` with `self_update.last_result` `1.21.1.1 → 1.22.0.1` `success=true` (15:37:56–15:38:43) and `relay_listener_ok: true` from their second cycle on (the first post-restart heartbeat reports `false` while the listener is still starting, as in earlier releases); `siemcore` `bezeq-pod-test-a`, `bezeq-pod-test-b`, `ip-172-26-13-54` and `widecore-test-1` heartbeating through `mysoc-testing-mysoc-ai` on `1.22.0.1` for 4–5 cycles; every `last_update_attempt` `success=true`; nothing pending; zero 5xx since deploy.
+- 15:54:43: widened to `alpha,beta` (`PUT …/target-groups`, both products) on Rony's explicit go; still 8/8 `alpha` nodes clean at 15:54.
+- 16:00 (`beta` soak pass): 2/2 `beta` nodes on `1.22.0.1` — `mysoc-cloud-mysoc-ai` (`ip-172-26-13-0`) `self_update` `1.21.1.1 → 1.22.0.1` `success=true` at 15:55:03, `relay_listener_ok: true`, 6 heartbeats since; `siemcore-cloud-01` (`ip-172-26-8-192`) heartbeating through it on `1.22.0.1` from 15:56:56, served from the relay cache after the relay's pull at 15:56:46; every `last_update_attempt` `success=true`; nothing pending; zero 5xx.
 
 ### What changed
 
