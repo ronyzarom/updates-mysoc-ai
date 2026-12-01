@@ -35,7 +35,7 @@ simulation:
   executor: filesystem
   artifact_dir: ./artifacts
   state_file: ./state.json
-  max_download_bytes: 1073741824
+  # max_download_bytes: 1073741824  # optional cap; unset = bounded by free disk
   legacy_fallback: true
   drain_timeout: 30s
   filesystem:

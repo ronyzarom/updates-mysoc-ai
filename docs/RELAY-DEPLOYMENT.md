@@ -285,9 +285,17 @@ delta-ingest path directly, or at a mysoc relay to measure the full chain.
   Children recover on their next heartbeat with no operator action. Publish
   updater releases to a ring expecting one such gap per relay in that ring.
 - **Cache hygiene**: the cache holds one verified copy per
-  `product/version/filename`, bounded by `relay.max_artifact_bytes` per
-  artifact (default 2 GiB). It is safe to delete; the relay re-fetches and
-  re-verifies on demand.
+  `product/version/filename`. An artifact has no fixed size cap unless
+  `relay.max_artifact_bytes` sets one (1.22.0+; earlier relays defaulted to
+  2 GiB): the cache disk's free space, less 256 MiB kept in reserve, is the
+  limit, so size the cache disk for the largest artifact you relay. It is safe
+  to delete; the relay re-fetches and re-verifies on demand.
+- **Pull-through**: a cache miss starts one pull from the parent per artifact
+  (1.22.0+). Children asking for the same artifact share it, other artifacts
+  and cache hits never wait behind it, and a child that gives up waiting does
+  not cancel it, so its next attempt finds the artifact cached. A pull is
+  bounded like a child download: it aborts after 2 minutes without data or
+  below the minimum speed, and otherwise runs as long as it keeps moving.
 - **Monitoring freshness**: the dashboard Fleet page shows `via <relay>` for
   rollup-reported nodes and their last-seen time as observed by the relay.
   A stale subtree usually means the relay itself lost its upstream, not the

@@ -700,11 +700,15 @@ func (s *Simulator) verifyAndDownload(ctx context.Context, offer *UpdateOffer, c
 		return nil, fmt.Errorf("signing.require is set but no signing key is configured")
 	}
 
-	// Bound the download by its own deadline (download_timeout), separate from
-	// server.timeout which bounds only metadata. A deadline already present on
-	// ctx (e.g. the self-update or product phase budget) still applies.
-	dlCtx, cancel := context.WithTimeout(ctx, s.config.downloadTimeout())
-	defer cancel()
+	// A download is bounded by the transfer guard (stall and minimum speed) and
+	// by the phase budget on ctx, which a healthy download pushes back. An
+	// operator-set download_timeout caps it end to end on top of that.
+	dlCtx := ctx
+	if timeout := s.config.downloadTimeout(); timeout > 0 {
+		var cancel context.CancelFunc
+		dlCtx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
 	result, err := client.DownloadArtifact(
 		dlCtx,
 		offer.DownloadURL,

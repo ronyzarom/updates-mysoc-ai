@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -216,8 +217,8 @@ func TestDownloadStallGuardAborts(t *testing.T) {
 	}()
 	select {
 	case e := <-done:
-		if e == nil {
-			t.Fatal("stalled download should have failed")
+		if !errors.Is(e, ErrDownloadStalled) {
+			t.Fatalf("stalled download: err = %v, want ErrDownloadStalled", e)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("stall guard did not abort a stalled download")

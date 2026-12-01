@@ -61,15 +61,15 @@ func main() {
 	// Create API server
 	server := api.NewServer(cfg, db, store)
 
-	// Create HTTP server with extended timeouts for large file uploads.
 	// SERVER_HOST participates in the bind address so production can listen
-	// on 127.0.0.1 only, behind the TLS-terminating proxy.
+	// on 127.0.0.1 only, behind the TLS-terminating proxy. These timeouts
+	// bound ordinary requests; artifact uploads and downloads push their own
+	// connection deadlines forward while bytes move (api/transfer.go), so an
+	// artifact of any size is cut only when it stops moving.
 	httpServer := &http.Server{
-		Addr:        fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port),
-		Handler:     server.Router(),
-		ReadTimeout: cfg.Server.UploadTimeout,
-		// Go's WriteTimeout starts at request handling time, so include the full
-		// upload budget plus a bounded response window.
+		Addr:         fmt.Sprintf("%s:%d", cfg.Server.Host, cfg.Server.Port),
+		Handler:      server.Router(),
+		ReadTimeout:  cfg.Server.UploadTimeout,
 		WriteTimeout: cfg.Server.UploadTimeout + 2*time.Minute,
 		IdleTimeout:  2 * time.Minute,
 	}

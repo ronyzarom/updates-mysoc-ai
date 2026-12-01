@@ -207,14 +207,20 @@ func (s *Server) handleListReleases(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleUploadRelease(w http.ResponseWriter, r *http.Request) {
 	// Check admin auth via middleware already
 
-	// Enforce the artifact size cap while streaming the request body. The
-	// ParseMultipartForm memory limit alone does not cap total request bytes.
-	r.Body = http.MaxBytesReader(w, r.Body, 500<<20)
-	// Spill large uploads to temporary disk; retain the total request cap.
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		writeError(w, http.StatusBadRequest, "failed to parse form")
+	// No fixed size cap: an upload is bounded by the free disk it lands on
+	// (the ParseMultipartForm memory limit alone does not cap request bytes).
+	transfer, limit, ok := s.receiveArtifact(w, r, true)
+	if !ok {
 		return
 	}
+	// Spill large uploads to temporary disk.
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		if !writeUploadTooLarge(w, err, limit) {
+			writeError(w, http.StatusBadRequest, "failed to parse form")
+		}
+		return
+	}
+	transfer.respondWithin(s.config.Server.UploadTimeout)
 
 	defer r.MultipartForm.RemoveAll()
 	productName := r.FormValue("product")
@@ -542,7 +548,7 @@ func (s *Server) handleDownloadRelease(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Issuer-Key-Id", release.IssuerKeyID)
 	}
 
-	io.Copy(w, reader)
+	serveArtifact(w, reader)
 }
 
 // handleUploadBinary handles uploading a specific binary file
@@ -556,6 +562,10 @@ func (s *Server) handleUploadBinary(w http.ResponseWriter, r *http.Request) {
 
 	// Read the binary from request body
 	defer r.Body.Close()
+	transfer, limit, ok := s.receiveArtifact(w, r, false)
+	if !ok {
+		return
+	}
 
 	path, err := s.storage.SaveNew(product, version, filename, r.Body)
 	if errors.Is(err, storage.ErrExists) {
@@ -563,9 +573,12 @@ func (s *Server) handleUploadBinary(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "failed to save binary: "+err.Error())
+		if !writeUploadTooLarge(w, err, limit) {
+			writeError(w, http.StatusInternalServerError, "failed to save binary: "+err.Error())
+		}
 		return
 	}
+	transfer.respondWithin(s.config.Server.UploadTimeout)
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"status":       "uploaded",
@@ -885,7 +898,7 @@ func (s *Server) handleDirectDownload(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Checksum-SHA256", release.Checksum)
 	}
 
-	io.Copy(w, reader)
+	serveArtifact(w, reader)
 }
 
 // Heartbeat handler

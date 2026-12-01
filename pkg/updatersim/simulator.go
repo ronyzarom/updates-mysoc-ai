@@ -347,8 +347,9 @@ func (s *Simulator) RunCycle(ctx context.Context, mode Mode) error {
 	}
 
 	// Whole-cycle deadline: a stuck cycle self-cancels here so the next tick is
-	// never starved (ErrCycleInProgress forever was a confirmed deadlock).
-	ctx, cancelCycle := context.WithTimeout(ctx, s.config.cycleTimeout())
+	// never starved (ErrCycleInProgress forever was a confirmed deadlock). Time
+	// a healthy artifact download spends moving bytes pushes it back.
+	ctx, cancelCycle := withBudget(ctx, s.config.cycleTimeout())
 	defer cancelCycle()
 
 	// Fresh credential-rejection signal per cycle.
@@ -428,9 +429,10 @@ func (s *Simulator) RunCycle(ctx context.Context, mode Mode) error {
 }
 
 // runProductCycle checks and (in non-observe modes) applies one product's
-// offer, bounded by the per-product deadline.
+// offer, bounded by the per-product deadline, which a healthy artifact
+// download pushes back.
 func (s *Simulator) runProductCycle(ctx context.Context, mode Mode, productName string) error {
-	ctx, cancel := context.WithTimeout(ctx, s.config.productTimeout())
+	ctx, cancel := withBudget(ctx, s.config.productTimeout())
 	defer cancel()
 
 	offer, err := s.Check(ctx, productName)
@@ -461,12 +463,13 @@ func (s *Simulator) runProductCycle(ctx context.Context, mode Mode, productName 
 	return s.processOffer(ctx, mode, offer)
 }
 
-// selfUpdatePhase runs the self-update check/apply with its own deadline, and
+// selfUpdatePhase runs the self-update check/apply with its own deadline
+// (pushed back by a healthy download, like the product and cycle budgets), and
 // (for nodes that hold an origin credential) falls back to server.fallback_url
 // if the parent is unreachable. A successful activation returns
 // ErrRestartPending; all other errors are returned for the cycle to record.
 func (s *Simulator) selfUpdatePhase(ctx context.Context, mode Mode) error {
-	ctx, cancel := context.WithTimeout(ctx, s.config.selfUpdateTimeout())
+	ctx, cancel := withBudget(ctx, s.config.selfUpdateTimeout())
 	defer cancel()
 
 	err := s.maybeSelfUpdate(ctx, mode, s.client)

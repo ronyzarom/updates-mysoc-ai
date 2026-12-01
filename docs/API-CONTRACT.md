@@ -308,11 +308,15 @@ compatibility and ignored (1.19.0+). Returns a `ReleaseInfo`
 - `Content-Length: <bytes>`
 - `X-Checksum-SHA256: <sha256>`
 
+A download has no time limit while it moves: the server drops it only when
+the client reads nothing for 2 minutes (1.22.0+; earlier servers cut any
+download at 32 minutes).
+
 **`POST /releases`** (multipart/form-data) fields:
 
 | Field           | Required | Notes                                                     |
 | --------------- | -------- | --------------------------------------------------------- |
-| `artifact`      | yes      | The file (max 500 MB)                                     |
+| `artifact`      | yes      | The file. No fixed size cap (1.22.0+; earlier servers took at most 500 MB): an upload larger than the server's free disk allows (spool plus storage, with 1 GiB kept free) is refused with `507 Insufficient Storage`, up front when `Content-Length` shows it, otherwise as the body streams. An upload is dropped only if it sends nothing for 2 minutes |
 | `product`       | yes      | Product name                                              |
 | `version`       | yes      | Release version (e.g. `v2.0.270`)                         |
 | `channel`       | no       | Legacy; do not send. Recorded as `stable`. Selects nothing (1.19.0+). Only isolated qualification sets `dual-alpha-<product>`, automatically; a release in that namespace is never part of a normal update offer, whatever its `target_groups` (1.19.0.8+) |

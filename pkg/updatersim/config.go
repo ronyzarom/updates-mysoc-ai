@@ -19,7 +19,6 @@ const (
 	defaultJitter           = 5 * time.Second
 	defaultDrainTimeout     = 30 * time.Second
 	defaultMaxResponseBytes = int64(1 << 20)
-	defaultMaxDownloadBytes = int64(1 << 30)
 	defaultCommandTimeout   = 60 * time.Second
 	// defaultFirstInstallTimeout bounds the first_install phase (fresh host,
 	// from version 0.0.0). Unlike a routine apply it provisions the whole host
@@ -42,13 +41,22 @@ const (
 	// at this deadline and the loop proceeds. It must exceed the per-product
 	// and first_install budgets.
 	defaultCycleTimeout = 60 * time.Minute
-	// defaultDownloadTimeout bounds one artifact download end-to-end; unlike
-	// server.timeout (metadata calls) it is never applied to the whole HTTP
-	// client, so a large artifact on a slow-but-progressing link completes.
-	defaultDownloadTimeout = 30 * time.Minute
+	// A download has no end-to-end deadline by default: artifacts have no size
+	// cap, so any fixed duration would cut a large one. It is bounded instead by
+	// the stall timeout and the minimum speed, and the time it spends moving
+	// bytes fast enough is not charged to the cycle, product, or self-update
+	// budget (see budget.go).
+	//
 	// defaultDownloadStallTimeout aborts a download that makes no progress for
 	// this long, which is the failure a slow link actually exhibits.
 	defaultDownloadStallTimeout = 2 * time.Minute
+	// defaultDownloadMinBytesPerSecond (1 Mbit/s) aborts a download whose
+	// average over the last stall window falls below it: a link that slow is
+	// better retried next cycle than held open for hours.
+	defaultDownloadMinBytesPerSecond = int64(125_000)
+	// downloadDiskReserve is left free when no fixed size cap is set and the
+	// download is bounded by the destination's free disk instead.
+	downloadDiskReserve = int64(256 << 20)
 	// defaultMaxUnavailableSeconds is the restart-window budget an apply may
 	// not exceed (invariant 7). Exceeding it never aborts an in-flight apply;
 	// it flags the report so alpha catches it.
@@ -206,7 +214,8 @@ type RelayConfig struct {
 	Listen string `yaml:"listen,omitempty"`
 	// CacheDir holds verified pull-through artifact copies.
 	CacheDir string `yaml:"cache_dir,omitempty"`
-	// MaxArtifactBytes bounds one cached artifact (default 2 GiB).
+	// MaxArtifactBytes caps one cached artifact. Unset means no fixed cap: the
+	// cache disk's free space is the limit.
 	MaxArtifactBytes int64 `yaml:"max_artifact_bytes,omitempty"`
 	// ChildOfflineAfter marks a child offline in rollups when it has not
 	// heartbeated for this long (default 5m).
@@ -279,13 +288,18 @@ type ServerConfig struct {
 	// token cannot authenticate to the origin, so Validate warns if this is set
 	// on a node whose server.url is itself a relay.
 	FallbackURL string `yaml:"fallback_url,omitempty"`
-	// DownloadTimeout bounds one artifact download end-to-end (default 30m). It
-	// is applied as a context deadline, never as the HTTP client's overall
-	// Timeout, so server.timeout keeps bounding only metadata calls.
+	// DownloadTimeout, when set, caps one artifact download end-to-end. Unset
+	// means no cap: the stall timeout and the minimum speed bound a download
+	// instead. It is applied as a context deadline, never as the HTTP client's
+	// overall Timeout, so server.timeout keeps bounding only metadata calls.
 	DownloadTimeout Duration `yaml:"download_timeout,omitempty"`
 	// DownloadStallTimeout aborts a download that transfers no bytes for this
 	// long (default 2m) — the real failure mode of a slow or dead link.
 	DownloadStallTimeout Duration `yaml:"download_stall_timeout,omitempty"`
+	// DownloadMinBytesPerSecond aborts a download whose average speed over the
+	// last stall window falls below it (default 125000, 1 Mbit/s). Lower it for
+	// a site whose link is slower than that.
+	DownloadMinBytesPerSecond int64 `yaml:"download_min_bytes_per_second,omitempty"`
 }
 
 // InstanceConfig identifies the simulated machine and its place in the product
@@ -327,11 +341,13 @@ type HeartbeatConfig struct {
 
 // SimulationConfig controls safe simulator behavior.
 type SimulationConfig struct {
-	Mode             Mode     `yaml:"mode"`
-	Executor         string   `yaml:"executor,omitempty"`
-	ArtifactDir      string   `yaml:"artifact_dir"`
-	StateFile        string   `yaml:"state_file"`
-	ManifestFile     string   `yaml:"manifest_file,omitempty"`
+	Mode         Mode   `yaml:"mode"`
+	Executor     string `yaml:"executor,omitempty"`
+	ArtifactDir  string `yaml:"artifact_dir"`
+	StateFile    string `yaml:"state_file"`
+	ManifestFile string `yaml:"manifest_file,omitempty"`
+	// MaxDownloadBytes caps one artifact download. Unset means no fixed cap:
+	// the artifact directory's free disk is the limit.
 	MaxDownloadBytes int64    `yaml:"max_download_bytes"`
 	LegacyFallback   bool     `yaml:"legacy_fallback"`
 	DrainTimeout     Duration `yaml:"drain_timeout"`
@@ -457,9 +473,6 @@ func (c *Config) setDefaults() {
 	if c.Simulation.StateFile == "" {
 		c.Simulation.StateFile = ".updater-simulator-state.json"
 	}
-	if c.Simulation.MaxDownloadBytes == 0 {
-		c.Simulation.MaxDownloadBytes = defaultMaxDownloadBytes
-	}
 	if c.Simulation.DrainTimeout.Duration == 0 {
 		c.Simulation.DrainTimeout.Duration = defaultDrainTimeout
 	}
@@ -469,11 +482,11 @@ func (c *Config) setDefaults() {
 	if c.Simulation.ProductTimeout.Duration == 0 {
 		c.Simulation.ProductTimeout.Duration = defaultProductTimeout
 	}
-	if c.Server.DownloadTimeout.Duration == 0 {
-		c.Server.DownloadTimeout.Duration = defaultDownloadTimeout
-	}
 	if c.Server.DownloadStallTimeout.Duration == 0 {
 		c.Server.DownloadStallTimeout.Duration = defaultDownloadStallTimeout
+	}
+	if c.Server.DownloadMinBytesPerSecond == 0 {
+		c.Server.DownloadMinBytesPerSecond = defaultDownloadMinBytesPerSecond
 	}
 	if c.Simulation.Filesystem.MaxUnavailableSeconds == 0 {
 		c.Simulation.Filesystem.MaxUnavailableSeconds = defaultMaxUnavailableSeconds
@@ -493,9 +506,6 @@ func (c *Config) setDefaults() {
 	if c.Relay.Enabled {
 		if c.Relay.CacheDir == "" {
 			c.Relay.CacheDir = "relay-cache"
-		}
-		if c.Relay.MaxArtifactBytes == 0 {
-			c.Relay.MaxArtifactBytes = 2 << 30 // 2 GiB
 		}
 		if c.Relay.ChildOfflineAfter.Duration == 0 {
 			c.Relay.ChildOfflineAfter.Duration = 5 * time.Minute
@@ -645,8 +655,14 @@ func (c *Config) Validate() error {
 	if c.Heartbeat.Jitter.Duration >= c.Heartbeat.Interval.Duration {
 		return fmt.Errorf("heartbeat jitter must be shorter than the interval")
 	}
-	if c.Simulation.MaxDownloadBytes <= 0 {
-		return fmt.Errorf("max_download_bytes must be positive")
+	if c.Simulation.MaxDownloadBytes < 0 {
+		return fmt.Errorf("max_download_bytes cannot be negative (leave it unset for no fixed cap)")
+	}
+	if c.Server.DownloadTimeout.Duration < 0 {
+		return fmt.Errorf("server.download_timeout cannot be negative (leave it unset for no cap)")
+	}
+	if c.Server.DownloadMinBytesPerSecond < 0 {
+		return fmt.Errorf("server.download_min_bytes_per_second cannot be negative")
 	}
 	if c.Simulation.DrainTimeout.Duration <= 0 {
 		return fmt.Errorf("drain_timeout must be positive")
@@ -709,8 +725,8 @@ func (c *Config) Validate() error {
 		if strings.TrimSpace(c.Relay.Listen) == "" {
 			return fmt.Errorf("relay.listen is required when relay.enabled is true")
 		}
-		if c.Relay.MaxArtifactBytes <= 0 {
-			return fmt.Errorf("relay.max_artifact_bytes must be positive")
+		if c.Relay.MaxArtifactBytes < 0 {
+			return fmt.Errorf("relay.max_artifact_bytes cannot be negative (leave it unset for no fixed cap)")
 		}
 		if (c.Relay.TLS.CertFile == "") != (c.Relay.TLS.KeyFile == "") {
 			return fmt.Errorf("relay.tls.cert_file and relay.tls.key_file must be set together")
@@ -785,11 +801,12 @@ func (c *Config) productTimeout() time.Duration {
 	return defaultProductTimeout
 }
 
+// downloadTimeout is the optional end-to-end download cap; 0 means none.
 func (c *Config) downloadTimeout() time.Duration {
 	if c.Server.DownloadTimeout.Duration > 0 {
 		return c.Server.DownloadTimeout.Duration
 	}
-	return defaultDownloadTimeout
+	return 0
 }
 
 // commandTimeout bounds a single rollback/report performed on a detached

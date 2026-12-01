@@ -297,7 +297,7 @@ simulation:
   artifact_dir: ./artifacts
   state_file: ./.updater-simulator-state.json
   manifest_file: ./system-template.json   # optional; required by `reconcile`
-  max_download_bytes: 1073741824
+  # max_download_bytes: 1073741824         # optional cap; unset = bounded by free disk
   legacy_fallback: false
   drain_timeout: 30s                       # graceful shutdown window for `run`
 

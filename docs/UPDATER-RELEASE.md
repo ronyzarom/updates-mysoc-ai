@@ -200,7 +200,7 @@ release, or the release that will make it hold.
 |---|-----------|--------|
 | 1 | Self-update is evaluated first in every cycle, in isolation, with its own deadline; its outcome never depends on heartbeat success or on any product hook. | 1.18.0.1 (code; Phase 1) |
 | 2 | A candidate binary must prove it boots on this host (real config and state, read-only preflight) before the symlink swap. | 1.18.0.1 (code; `preflight` subcommand) |
-| 3 | Every phase has a deadline, including downloads; a stalled cycle is cancelled, never waited on. | 1.18.0.1 (code; cycle/product/download/stall deadlines) |
+| 3 | Every phase has a deadline, including downloads; a stalled cycle is cancelled, never waited on. A download is bounded by how it moves, not how long it takes: it is aborted after `download_stall_timeout` without data or below `download_min_bytes_per_second`, and the time it spends moving bytes fast enough is not charged to the cycle, product or self-update deadline, so an artifact of any size completes on a steady link while a stalled one is still cut. | 1.18.0.1 (code; cycle/product/download/stall deadlines); 1.22.0.1 (minimum speed replaces the fixed download deadline) |
 | 4 | An out-of-process, root-owned backstop restores `.previous` if the activated binary keeps dying during the handoff. | 1.18.0.2 kit (Phase 2: `OnFailure` restore unit + root `-self-restore` script; pending host-rollout approval) |
 | 5 | Several trusted signing keys; the self-update product is served on a frozen protocol by server and relays. | 1.18.0.1 (code; `public_keys` + frozen offer pass-through) |
 | 6 | Compatibility with the previous release's `config.yaml` and `state.json` is a build-time test. | 1.18.0.1 (code; `testdata/compat/`) |

@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,7 +65,15 @@ type Relay struct {
 	// re-queues a summary when its aggregates actually changed.
 	lastSummary *platformtypes.FleetSummary
 
-	cacheMu sync.Mutex // serializes pull-through fetches
+	// pulls holds the in-flight cache fills, one per artifact: requests for the
+	// same artifact share one check and one pull from the parent, and other
+	// artifacts (cached or not) never wait behind it. A pull runs on pullCtx,
+	// not on a child's request, so a child that gives up waiting does not
+	// cancel it; pullCtx ends only when the relay shuts down.
+	pullMu    sync.Mutex
+	pulls     map[string]*relayPull
+	pullCtx   context.Context
+	stopPulls context.CancelFunc
 
 	// draining is set while the relay is shutting down (self-update activation
 	// or SIGTERM): new child requests are refused with 503 + Retry-After so the
@@ -151,7 +160,9 @@ func NewRelay(cfg *Config, upstream *Client, logger *slog.Logger) (*Relay, error
 		children:    map[string]*childState{},
 		ipChildren:  map[string]int{},
 		delta:       newDeltaTracker(defaultDeltaBatch),
+		pulls:       map[string]*relayPull{},
 	}
+	relay.pullCtx, relay.stopPulls = context.WithCancel(context.Background())
 	if pubHex := strings.TrimSpace(cfg.Signing.PublicKey); pubHex != "" {
 		pub, err := signing.ParsePublicKeyHex(pubHex)
 		if err != nil {
@@ -264,6 +275,7 @@ func (r *Relay) Serve(ctx context.Context) error {
 			r.logger.Warn("relay drain window exceeded; forcing close", "error", err)
 			_ = server.Close()
 		}
+		r.stopPulls()
 		return nil
 	case err := <-errCh:
 		if errors.Is(err, http.ErrServerClosed) {
@@ -874,6 +886,9 @@ func (r *Relay) handleChildDownload(w http.ResponseWriter, req *http.Request) {
 	defer file.Close()
 
 	w.Header().Set("Content-Type", "application/octet-stream")
+	if info, err := file.Stat(); err == nil {
+		w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
+	}
 	w.Header().Set("Content-Disposition", "attachment; filename="+filepath.Base(path))
 	w.Header().Set("X-Checksum-SHA256", meta.Checksum)
 	if meta.Signature != "" {
@@ -929,15 +944,13 @@ func releaseMetaBody(meta *platformtypes.Release) map[string]interface{} {
 }
 
 // ensureCached returns release metadata and the local path of the verified
-// artifact, downloading it from the parent if the cache misses.
+// artifact, downloading it from the parent if the cache misses. It waits for
+// the shared cache fill (see pulls) until ctx ends.
 func (r *Relay) ensureCached(
 	ctx context.Context,
 	product, version string,
 	kinds ...string,
 ) (*platformtypes.Release, string, error) {
-	r.cacheMu.Lock()
-	defer r.cacheMu.Unlock()
-
 	meta, err := r.upstream.GetReleaseMeta(ctx, product, version, kinds...)
 	if err != nil {
 		return nil, "", fmt.Errorf("fetch release metadata: %w", err)
@@ -982,9 +995,62 @@ func (r *Relay) ensureCached(
 		fileName = fmt.Sprintf("%s-%s-%s-%s.artifact", product, version, kind, meta.Checksum)
 	}
 	cachePath := filepath.Join(r.config.Relay.CacheDir, safeFileName(fileName))
+	pull := r.startPull(cachePath, func(ctx context.Context) (string, error) {
+		return r.fillCache(ctx, product, version, kind, fileName, cachePath, meta)
+	})
+	select {
+	case <-pull.done:
+		if pull.err != nil {
+			return nil, "", pull.err
+		}
+		return meta, pull.path, nil
+	case <-ctx.Done():
+		return nil, "", ctx.Err()
+	}
+}
+
+// relayPull is one in-flight cache fill; path and err are set before done
+// closes.
+type relayPull struct {
+	done chan struct{}
+	path string
+	err  error
+}
+
+// startPull returns the in-flight fill for key, starting fill if there is none.
+// The fill runs under the same budget as a product phase, pushed back while
+// the artifact downloads at a healthy speed, so a parent that never answers
+// cannot hold the slot forever.
+func (r *Relay) startPull(key string, fill func(context.Context) (string, error)) *relayPull {
+	r.pullMu.Lock()
+	defer r.pullMu.Unlock()
+	if p, ok := r.pulls[key]; ok {
+		return p
+	}
+	p := &relayPull{done: make(chan struct{})}
+	r.pulls[key] = p
+	go func() {
+		ctx, cancel := withBudget(r.pullCtx, r.config.productTimeout())
+		defer cancel()
+		p.path, p.err = fill(ctx)
+		r.pullMu.Lock()
+		delete(r.pulls, key)
+		r.pullMu.Unlock()
+		close(p.done)
+	}()
+	return p
+}
+
+// fillCache returns cachePath when it already holds the verified artifact, and
+// otherwise pulls it from the parent.
+func (r *Relay) fillCache(
+	ctx context.Context,
+	product, version, kind, fileName, cachePath string,
+	meta *platformtypes.Release,
+) (string, error) {
 	if info, err := os.Stat(cachePath); err == nil && info.Size() > 0 {
 		if kind == "" {
-			return meta, cachePath, nil
+			return cachePath, nil
 		}
 		f, err := os.Open(cachePath)
 		if err == nil {
@@ -992,11 +1058,11 @@ func (r *Relay) ensureCached(
 			_, copyErr := io.Copy(h, f)
 			f.Close()
 			if copyErr == nil && info.Size() == meta.ArtifactSize && hex.EncodeToString(h.Sum(nil)) == meta.Checksum {
-				return meta, cachePath, nil
+				return cachePath, nil
 			}
 		}
 		if err := os.Remove(cachePath); err != nil {
-			return nil, "", err
+			return "", err
 		}
 	}
 
@@ -1013,7 +1079,7 @@ func (r *Relay) ensureCached(
 		r.config.Relay.MaxArtifactBytes,
 	)
 	if err != nil {
-		return nil, "", fmt.Errorf("pull artifact from parent: %w", err)
+		return "", fmt.Errorf("pull artifact from parent: %w", err)
 	}
 	r.logger.Info("artifact cached at relay",
 		"product", product,
@@ -1021,7 +1087,7 @@ func (r *Relay) ensureCached(
 		"bytes", result.Size,
 		"sha256", result.Checksum,
 	)
-	return meta, result.Path, nil
+	return result.Path, nil
 }
 
 // authorizeChild enforces credential presence and, for known children, the

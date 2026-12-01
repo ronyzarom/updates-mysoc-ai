@@ -73,14 +73,18 @@ heartbeat:
 #     - "PRIMARY-HEX-PUBLIC-KEY"
 #     - "ROTATED-IN-HEX-PUBLIC-KEY"
 # server:
-#   download_timeout: 30m        # whole-artifact download budget (not metadata)
 #   download_stall_timeout: 2m   # abort a download that makes no progress
+#   download_min_bytes_per_second: 125000  # abort below ~1 Mbit/s (stall-window average)
+#   # download_timeout is unset: no end-to-end cap, so a large artifact on a
+#   # steady link completes. Set it only to force a ceiling.
 #   # fallback_url: https://updates.mysoc.ai   # TIER-1 ONLY — a mysoc node that
 #   #   holds an origin credential may self-update from the origin when its
 #   #   parent fails. A relay child must NOT set it.
 # simulation:
 #   cycle_timeout: 60m    # a stuck cycle self-cancels instead of starving ticks
 #   product_timeout: 40m  # per-product budget within a cycle
+#   # Time a download spends moving bytes above the minimum speed is not
+#   # charged to cycle_timeout, product_timeout or self_update.timeout.
 #   filesystem:
 #     max_unavailable_seconds: 120   # restart-window budget; a breach flags the
 #                                    # report (never aborts) and blocks promotion.

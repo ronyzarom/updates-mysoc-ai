@@ -448,7 +448,11 @@ implementation):
 Other confirmed limits and rules:
 
 - Request body caps: 4 MB (heartbeat), 1 MB (check, report).
-- Maximum artifact size: **500 MB** (server-side upload cap; SWF is far below).
+- Maximum artifact size: none fixed (server 1.22.0+; earlier servers capped
+  uploads at 500 MB). Size an agent's download by the `Content-Length` header
+  and its own free disk, and abort on a stalled or crawling transfer rather
+  than on a fixed end-to-end deadline: a large artifact on a slow but steady
+  link must be allowed to finish.
 - No redirects are ever issued — configure your HTTP client to **not follow
   redirects** and treat one as an error.
 - Install reports are idempotent — a duplicate report simply overwrites the

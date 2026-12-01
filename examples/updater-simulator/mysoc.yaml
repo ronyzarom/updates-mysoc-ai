@@ -32,7 +32,7 @@ simulation:
   mode: observe
   artifact_dir: ./artifacts
   state_file: ./.mysoc-simulator-state.json
-  max_download_bytes: 1073741824
+  # max_download_bytes: 1073741824  # optional cap; unset = bounded by free disk
   legacy_fallback: false
 
 products:

@@ -34,6 +34,12 @@ var (
 	ErrMissingChecksum = errors.New("artifact checksum is required")
 	// ErrExternalDownload indicates an unapproved cross-origin artifact URL.
 	ErrExternalDownload = errors.New("external artifact download is not allowed")
+	// ErrDownloadStalled indicates a download that sent no bytes for the stall
+	// timeout.
+	ErrDownloadStalled = errors.New("artifact download stalled")
+	// ErrDownloadTooSlow indicates a download whose average speed over the
+	// stall window fell below the minimum.
+	ErrDownloadTooSlow = errors.New("artifact download too slow")
 )
 
 // APIError is a non-success response from the Updates Server.
@@ -169,6 +175,7 @@ type Client struct {
 	// httpClient.
 	downloadClient         *http.Client
 	downloadStallTimeout   time.Duration
+	downloadMinRate        int64 // bytes per second over the stall window
 	licenseKey             string
 	apiKey                 string
 	relayToken             string
@@ -195,9 +202,14 @@ func NewClient(cfg ServerConfig) (*Client, error) {
 	if stall <= 0 {
 		stall = defaultDownloadStallTimeout
 	}
+	minRate := cfg.DownloadMinBytesPerSecond
+	if minRate <= 0 {
+		minRate = defaultDownloadMinBytesPerSecond
+	}
 	client := &Client{
 		baseURL:                baseURL,
 		downloadStallTimeout:   stall,
+		downloadMinRate:        minRate,
 		licenseKey:             cfg.LicenseKey,
 		apiKey:                 cfg.APIKey,
 		maxResponseBytes:       cfg.MaxResponseBytes,
@@ -221,7 +233,7 @@ func NewClient(cfg ServerConfig) (*Client, error) {
 		Timeout:       cfg.Timeout.Duration,
 		CheckRedirect: checkRedirect,
 	}
-	// No Timeout: bounded by context + stall guard in DownloadArtifact.
+	// No Timeout: bounded by context + transfer guard in DownloadArtifact.
 	client.downloadClient = &http.Client{CheckRedirect: checkRedirect}
 	if cfg.CAFile != "" {
 		transport, err := transportWithCA(cfg.CAFile)
@@ -408,6 +420,7 @@ func (c *Client) CheckLatest(
 }
 
 // DownloadArtifact downloads and verifies an artifact without executing it.
+// maxBytes caps the artifact; 0 bounds it by the destination's free disk.
 func (c *Client) DownloadArtifact(
 	ctx context.Context,
 	rawURL, expectedChecksum, destinationDir, fileName string,
@@ -422,10 +435,11 @@ func (c *Client) DownloadArtifact(
 		return nil, ErrExternalDownload
 	}
 
-	// A stall guard cancels this request if no bytes arrive for the stall
-	// window, which is the real failure of a slow or dead link. The overall
-	// download is bounded by any deadline already on ctx (download_timeout),
-	// applied by the caller.
+	// The transfer guard cancels this request if no bytes arrive for the stall
+	// window or the speed falls below the minimum, which is how a slow or dead
+	// link fails. The time it spends moving bytes fast enough is given back to
+	// the phase budgets on ctx; any fixed deadline on ctx (download_timeout)
+	// still applies.
 	dlCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -458,12 +472,25 @@ func (c *Client) DownloadArtifact(
 	if expectedChecksum != "" && headerChecksum != "" && expectedChecksum != headerChecksum {
 		return nil, fmt.Errorf("%w: metadata and response header disagree", ErrChecksumMismatch)
 	}
-	if maxBytes <= 0 {
-		return nil, fmt.Errorf("maximum artifact size must be positive")
-	}
-
 	if err := os.MkdirAll(destinationDir, 0700); err != nil {
 		return nil, fmt.Errorf("create artifact directory: %w", err)
+	}
+	limit := maxBytes
+	if limit <= 0 {
+		limit, err = downloadDiskBudget(destinationDir)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if limit > 0 && response.ContentLength > limit {
+		if maxBytes > 0 {
+			return nil, fmt.Errorf("artifact is %d bytes, above the maximum of %d", response.ContentLength, maxBytes)
+		}
+		return nil, fmt.Errorf("%w: artifact is %d bytes, %s can take %d", ErrInsufficientDisk, response.ContentLength, destinationDir, limit)
+	}
+	body := io.Reader(response.Body)
+	if limit > 0 {
+		body = io.LimitReader(response.Body, limit+1)
 	}
 	safeName := safeFileName(fileName)
 	tempFile, err := os.CreateTemp(destinationDir, "."+safeName+".tmp-*")
@@ -478,23 +505,29 @@ func (c *Client) DownloadArtifact(
 	}
 
 	hasher := sha256.New()
-	written, copyErr := copyWithStallGuard(
-		io.MultiWriter(tempFile, hasher),
-		io.LimitReader(response.Body, maxBytes+1),
-		c.downloadStallTimeout,
-		cancel,
-		c.progressFn,
-	)
+	guard := transferGuard{
+		stall:      c.downloadStallTimeout,
+		minRate:    c.downloadMinRate,
+		onProgress: c.progressFn,
+		onHealthy:  func(d time.Duration) { extendBudgets(ctx, d) },
+	}
+	written, copyErr := guard.copy(io.MultiWriter(tempFile, hasher), body, cancel)
 	if copyErr != nil {
 		tempFile.Close()
 		if ctx.Err() != nil {
 			return nil, fmt.Errorf("download artifact: %w", ctx.Err())
 		}
+		if errors.Is(copyErr, ErrDownloadStalled) || errors.Is(copyErr, ErrDownloadTooSlow) {
+			return nil, copyErr
+		}
 		return nil, fmt.Errorf("write artifact: %w", copyErr)
 	}
-	if written > maxBytes {
+	if limit > 0 && written > limit {
 		tempFile.Close()
-		return nil, fmt.Errorf("artifact exceeds maximum size of %d bytes", maxBytes)
+		if maxBytes > 0 {
+			return nil, fmt.Errorf("artifact exceeds maximum size of %d bytes", maxBytes)
+		}
+		return nil, fmt.Errorf("%w: artifact exceeds the %d bytes %s can take", ErrInsufficientDisk, limit, destinationDir)
 	}
 	if err := tempFile.Sync(); err != nil {
 		tempFile.Close()
@@ -636,52 +669,116 @@ func (c *Client) addAuthHeaders(request *http.Request) {
 	}
 }
 
-// copyWithStallGuard copies src to dst, cancelling (via cancel) if no bytes are
-// transferred for stall. A stalled underlying HTTP body Read then unblocks with
-// a context error. stall <= 0 disables the guard. It returns the number of
-// bytes written.
-func copyWithStallGuard(dst io.Writer, src io.Reader, stall time.Duration, cancel context.CancelFunc, onProgress func()) (int64, error) {
-	var written int64
-	if stall <= 0 {
-		if onProgress != nil {
-			onProgress()
+// transferGuard bounds a download by how it moves rather than how long it
+// takes: it aborts one that sends no bytes for stall, or whose average speed
+// over the last stall window falls below minRate, and reports the time spent
+// moving bytes fast enough so the caller's phase budgets can be pushed back by
+// it. stall <= 0 disables the guard; minRate <= 0 disables the speed check.
+type transferGuard struct {
+	stall      time.Duration
+	minRate    int64
+	onProgress func()              // liveness: keeps the watchdog fed
+	onHealthy  func(time.Duration) // time that moved bytes fast enough
+}
+
+// copy copies src to dst. When the guard trips it cancels the request (a
+// blocked HTTP body Read then unblocks with a context error) and returns
+// ErrDownloadStalled or ErrDownloadTooSlow instead of that context error.
+func (g transferGuard) copy(dst io.Writer, src io.Reader, cancel context.CancelFunc) (int64, error) {
+	if g.stall <= 0 {
+		if g.onProgress != nil {
+			g.onProgress()
 		}
 		return io.Copy(dst, src)
 	}
 
-	var progress int64 // atomically updated with total bytes read
+	var progress atomic.Int64
+	var tripped atomic.Value // error
 	done := make(chan struct{})
-	defer close(done)
+	watched := make(chan struct{})
 	go func() {
-		ticker := time.NewTicker(stall)
-		defer ticker.Stop()
-		last := int64(0)
-		for {
-			select {
-			case <-done:
+		defer close(watched)
+		g.watch(&progress, done, func(err error) {
+			tripped.Store(err)
+			cancel()
+		})
+	}()
+	written, err := copyCounting(dst, src, &progress)
+	close(done)
+	<-watched
+	if err != nil {
+		if reason, ok := tripped.Load().(error); ok {
+			return written, reason
+		}
+	}
+	return written, err
+}
+
+func (g transferGuard) watch(progress *atomic.Int64, done <-chan struct{}, trip func(error)) {
+	type sample struct {
+		at    time.Time
+		bytes int64
+	}
+	tick := g.stall / 8
+	if tick <= 0 {
+		tick = g.stall
+	}
+	start := time.Now()
+	ticker := time.NewTicker(tick)
+	defer ticker.Stop()
+	window := []sample{{start, 0}}
+	lastBytes, lastAdvance, lastTick := int64(0), start, start
+	for {
+		select {
+		case <-done:
+			return
+		case now := <-ticker.C:
+			bytes := progress.Load()
+			elapsed := now.Sub(lastTick)
+			lastTick = now
+			window = append(window, sample{now, bytes})
+			// Keep one sample at or before the window start as the base.
+			for len(window) > 1 && !window[1].at.After(now.Add(-g.stall)) {
+				window = window[1:]
+			}
+			advanced := bytes > lastBytes
+			if advanced {
+				lastBytes, lastAdvance = bytes, now
+			}
+			if now.Sub(lastAdvance) >= g.stall {
+				trip(fmt.Errorf("%w: no data for %s", ErrDownloadStalled, g.stall))
 				return
-			case <-ticker.C:
-				now := atomic.LoadInt64(&progress)
-				if now == last {
-					// No progress for a full stall window: abort the request.
-					cancel()
+			}
+			// Speed is judged when bytes arrive: a crawl trips it on its next
+			// trickle, while a download that stopped is left to the stall check.
+			if advanced && g.minRate > 0 && now.Sub(start) >= g.stall {
+				base := window[0]
+				rate := float64(bytes-base.bytes) / now.Sub(base.at).Seconds()
+				if rate < float64(g.minRate) {
+					trip(fmt.Errorf("%w: %.0f bytes/s over the last %s, minimum %d",
+						ErrDownloadTooSlow, rate, g.stall, g.minRate))
 					return
 				}
-				// Download advanced this window: mark liveness so a long but
-				// progressing download keeps the watchdog fed.
-				if onProgress != nil {
-					onProgress()
+			}
+			if advanced {
+				if g.onProgress != nil {
+					g.onProgress()
 				}
-				last = now
+				if g.onHealthy != nil {
+					g.onHealthy(elapsed)
+				}
 			}
 		}
-	}()
+	}
+}
 
+func copyCounting(dst io.Writer, src io.Reader, progress *atomic.Int64) (int64, error) {
+	var written int64
 	buf := make([]byte, 32*1024)
 	for {
 		n, readErr := src.Read(buf)
 		if n > 0 {
-			atomic.AddInt64(&progress, int64(n))
+			progress.Add(int64(n))
 			if _, writeErr := dst.Write(buf[:n]); writeErr != nil {
 				return written, writeErr
 			}
@@ -694,6 +791,20 @@ func copyWithStallGuard(dst io.Writer, src io.Reader, stall time.Duration, cance
 			return written, readErr
 		}
 	}
+}
+
+// downloadDiskBudget is the largest artifact dir can take while keeping
+// downloadDiskReserve free, or 0 (no bound) where free disk cannot be measured.
+func downloadDiskBudget(dir string) (int64, error) {
+	free, err := freeDiskBytes(dir)
+	if err != nil {
+		return 0, nil
+	}
+	budget := int64(free) - downloadDiskReserve
+	if budget <= 0 {
+		return 0, fmt.Errorf("%w: %d bytes free in %s, %d kept in reserve", ErrInsufficientDisk, free, dir, downloadDiskReserve)
+	}
+	return budget, nil
 }
 
 func readBounded(reader io.Reader, maximum int64) ([]byte, error) {

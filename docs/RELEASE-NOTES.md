@@ -9,6 +9,32 @@ see the Relay section of [UPDATER-RELEASE.md](UPDATER-RELEASE.md).
 
 ---
 
+## 1.22.0 — No fixed artifact size cap; downloads bounded by speed, not duration
+
+**Build:** 1.22.0.1 · branch `version/1.22.0` (cut from `main` at `ba518a8`, which contains `v1.21.1.1`).
+**Status:** local candidate — validated locally, **not deployed**. Server, nginx, and updater rollout wait for an explicit instruction.
+
+### What changed
+
+- **Server upload (`internal/server/api/handlers.go`, `transfer.go`):** The 500 MiB `MaxBytesReader` cap on `POST /api/v1/releases` is replaced by a free-disk budget: the body is spooled to the temp dir and then copied into local storage, so the server needs room for both (twice the upload when they share a disk) with 1 GiB kept free. Larger uploads get `507 Insufficient Storage` — up front from `Content-Length`, otherwise as the body streams. `PUT /api/v1/releases/{product}/{version}/{filename}`, which had no cap and no disk check, gets the same check against the storage disk.
+- **Server timeouts (`cmd/update-server/main.go`, `transfer.go`):** `ReadTimeout`/`WriteTimeout` (30m / 32m from `SERVER_UPLOAD_TIMEOUT`) still bound ordinary requests, but uploads and both artifact download routes push their connection deadlines forward while bytes move, so an artifact is cut only after 2 minutes without progress. Before, the 32-minute write timeout also cut any artifact download still in flight.
+- **Updater size caps (`pkg/updatersim/config.go`, `client.go`):** `simulation.max_download_bytes` (was 1 GiB) and `relay.max_artifact_bytes` (was 2 GiB) default to unset, meaning no fixed cap: a download is bounded by the destination's free disk less 256 MiB, checked from `Content-Length` before any byte is written and enforced while streaming. An explicit value is still honored; negative values are rejected.
+- **Updater time limits (`client.go`, `budget.go`, `simulator.go`, `selfupdate.go`):** The 30-minute default `server.download_timeout` is gone (an explicit value is still honored). A download is aborted after `download_stall_timeout` (2m) without data, or — new — when its average over the last stall window falls below `server.download_min_bytes_per_second` (default 125000, 1 Mbit/s). The cycle, product, and self-update deadlines are now extendable: time a download spends moving bytes at a healthy speed is given back to them, so a large artifact on a steady link completes while everything else in a cycle keeps its deadline (invariant 3 updated). Errors name the cause (`artifact download stalled` / `artifact download too slow`).
+- **Relay pull-through (`relay.go`):** One global lock used to serialize every child download, cache hits included, behind whichever pull from the parent was running. Now each artifact has its own in-flight fill: children asking for the same artifact share one check and one pull, other artifacts and cache hits never wait, and the pull runs detached from the child's request (bounded like a product phase, extended while healthy, cancelled on relay shutdown), so a child that gives up waiting no longer throws the partial pull away. Child downloads now carry `Content-Length`.
+
+### Deploy notes
+
+- **Production nginx** (not tracked in this repo): the `/api/` location and the versioned download location (`~ ^/(siemcore|mysoc|mysoc-updater)/v…`) set `client_max_body_size 500M`. Set it to `0` (no limit; the server enforces the disk budget) in both, `nginx -t`, reload. `proxy_request_buffering off`, `proxy_buffering off`, and the 1800s `client_body_timeout`/`proxy_read_timeout`/`proxy_send_timeout` are per-operation idle limits and stay as they are.
+- Artifacts above 1 GiB are only safe once every updater on the download path (each relay hop and the leaf) runs `1.22.0.1`; until then publish nothing above 1 GiB.
+
+### Relay compatibility
+
+- **Mixed-version tolerance:** No wire or schema change. The relay adds `Content-Length` to child downloads (additive; children that ignore it are unaffected). Older relays and updaters keep their own 1 GiB download / 2 GiB relay-cache caps and 30-minute download deadline, so an artifact above 1 GiB fails on any hop still on `1.21.1.1` or earlier, cleanly and retried each cycle — it never half-installs. No DB migration.
+- **Minimum hop version for artifacts above 1 GiB, or downloads longer than 30 minutes:** `1.22.0.1` on the updates server, every relay on the path, and the leaf updater.
+- **Child-facing changes:** None breaking. `507` on uploads is admin-API only.
+
+---
+
 ## 1.21.1 — Enrollment polish: signing-key TOFU fallback, operator widecore tier, relayed initial ring
 
 **Build:** 1.21.1.1 · commit `67c4884` · tag `v1.21.1.1` · branch `version/1.21.1` (cut from `main` at `df19d1e`, which contains `v1.21.0.1` and `v1.20.0.2`).
